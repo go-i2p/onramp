@@ -169,7 +169,7 @@ func routeByHostname[T any](network, target, hostname, i2pLog, torLog string, i2
 }
 
 // setupNamedListener logs and creates a listener using the provided constructor.
-func setupNamedListener(args []string, name string, setupLog, failLog, successLog string, constructor func(...string) (net.Listener, error)) (net.Listener, error) {
+func setupNamedListener(args []string, name, setupLog, failLog, successLog string, constructor func(...string) (net.Listener, error)) (net.Listener, error) {
 	log.WithFields(logger.Fields{
 		"args": args,
 		"name": name,
