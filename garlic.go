@@ -997,7 +997,7 @@ func newGarlic(tunName, samAddr, user, password string, options []string) (*Garl
 		// Wait until the SAM port is actually accepting connections before we
 		// attempt to create a SAM session, otherwise we race and get
 		// "connection refused".
-		if err := waitForSAMReady(g.getAddr(), 30*time.Second); err != nil {
+		if err := waitForSAMReady(g.getAddr(), 300*time.Second); err != nil {
 			log.WithError(err).Error("Embedded SAM bridge did not become ready")
 			g.Bridge.Stop(context.Background())
 			return nil, fmt.Errorf("onramp NewGarlic: %v", err)
