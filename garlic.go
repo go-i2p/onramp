@@ -39,9 +39,10 @@ type Garlic struct {
 	streamSub          *primary.StreamSubSession                     // Stream subsession for TCP-like connections
 	streamSubsByPort   map[streamPortTuple]*primary.StreamSubSession // Port-specific stream subsessions keyed by FROM_PORT/TO_PORT
 	persistentFromPort int                                           // Lazily selected local virtual port reused across DialToPort calls without explicit FROM_PORT
-	streamSubsMu       sync.Mutex
-	hybrid2Sub         *hybrid2.HybridSession  // Hybrid2 session for efficient datagram messaging
-	hybrid1Sub         *hybrid1.Hybrid1Session // Hybrid1 session for i2pd-compatible datagrams
+	streamSubsMu       sync.Mutex                                    // Guards the creation of stream subsessions
+	samMu              sync.Mutex                                    // Guards SAM and the creation of the PRIMARY session
+	hybrid2Sub         *hybrid2.HybridSession                        // Hybrid2 session for efficient datagram messaging
+	hybrid1Sub         *hybrid1.Hybrid1Session                       // Hybrid1 session for i2pd-compatible datagrams
 
 	// Common fields
 	ServiceKeys *i2pkeys.I2PKeys
@@ -189,6 +190,8 @@ func (g *Garlic) getHybrid2ID() string {
 }
 
 func (g *Garlic) samSession() (*sam3.SAM, error) {
+	g.samMu.Lock()
+	defer g.samMu.Unlock()
 	if g.SAM == nil {
 		log.WithField("address", g.getAddr()).Debug("Creating new SAM session")
 		var err error
@@ -214,6 +217,8 @@ func (g *Garlic) samSession() (*sam3.SAM, error) {
 //
 // Returns the PRIMARY session or an error if creation fails.
 func (g *Garlic) setupPrimarySession() (*primary.PrimarySession, error) {
+	g.samMu.Lock()
+	defer g.samMu.Unlock()
 	if g.primary == nil {
 		log.WithField("name", g.getName()).Debug("Setting up PRIMARY session")
 
@@ -226,6 +231,18 @@ func (g *Garlic) setupPrimarySession() (*primary.PrimarySession, error) {
 		}
 
 		log.WithField("address", g.ServiceKeys.Address.Base32()).Debug("Creating PRIMARY session with keys")
+
+		// SAM bridges close connections that are idle or that failed to create a
+		// session, so the one from before can't be used.
+		if g.SAM != nil {
+			_ = g.SAM.Close()
+		}
+		g.SAM, err = createSAMSession(g.getAddr(), g.samUser, g.samPassword)
+		if err != nil {
+			g.SAM = nil
+			log.WithError(err).Error("Failed to connect for PRIMARY session")
+			return nil, fmt.Errorf("onramp setupPrimarySession: %v", err)
+		}
 
 		// Create PRIMARY session with Ed25519 signature type (type 7)
 		// This provides modern cryptography and is the recommended default
@@ -255,6 +272,8 @@ func (g *Garlic) setupPrimarySession() (*primary.PrimarySession, error) {
 //
 // Returns the stream subsession or an error if creation fails.
 func (g *Garlic) setupStreamSubSession() (*primary.StreamSubSession, error) {
+	g.streamSubsMu.Lock()
+	defer g.streamSubsMu.Unlock()
 	if g.streamSub == nil {
 		log.WithField("name", g.getName()).Debug("Setting up stream subsession")
 
@@ -461,7 +480,7 @@ func (g *Garlic) setupHybrid1Session() (*hybrid1.Hybrid1Session, error) {
 // ensureSAMSession initializes the Garlic SAM connection for a public method.
 func (g *Garlic) ensureSAMSession(method, failureMessage string) error {
 	var err error
-	if g.SAM, err = g.samSession(); err != nil {
+	if _, err = g.samSession(); err != nil {
 		log.WithError(err).Error(failureMessage)
 		return fmt.Errorf("onramp %s: %v", method, err)
 	}
@@ -769,19 +788,20 @@ func (g *Garlic) DialContext(ctx context.Context, net, addr string) (net.Conn, e
 		return g.DialContextToPort(ctx, net, addr)
 	}
 
-	if g.SAM, err = g.samSession(); err != nil {
+	if _, err = g.samSession(); err != nil {
 		log.WithError(err).Error("Failed to create SAM session")
 		return nil, fmt.Errorf("onramp DialContext: %v", err)
 	}
 
 	// Setup stream subsession instead of old stream session
-	if g.streamSub, err = g.setupStreamSubSession(); err != nil {
+	streamSub, err := g.setupStreamSubSession()
+	if err != nil {
 		log.WithError(err).Error("Failed to setup stream subsession")
 		return nil, fmt.Errorf("onramp DialContext: %v", err)
 	}
 
 	log.Debug("Attempting to establish connection with context")
-	conn, err := g.streamSub.StreamSession.DialContext(ctx, dialAddr)
+	conn, err := streamSub.StreamSession.DialContext(ctx, dialAddr)
 	if err != nil {
 		log.WithError(err).Error("Failed to establish connection")
 		return nil, err
@@ -826,7 +846,7 @@ func (g *Garlic) DialContextToPort(ctx context.Context, network, addr string, fr
 		"to_port":   toPort,
 	}).Debug("Attempting to dial with context and explicit SAM virtual ports")
 
-	if g.SAM, err = g.samSession(); err != nil {
+	if _, err = g.samSession(); err != nil {
 		log.WithError(err).Error("Failed to create SAM session")
 		return nil, fmt.Errorf("onramp DialContextToPort: %v", err)
 	}
@@ -964,7 +984,7 @@ func (g *Garlic) DeleteKeys() error {
 func (g *Garlic) Primary() (*primary.PrimarySession, error) {
 	// Ensure SAM connection exists
 	var err error
-	if g.SAM, err = g.samSession(); err != nil {
+	if _, err = g.samSession(); err != nil {
 		return nil, fmt.Errorf("onramp Primary: %v", err)
 	}
 	// Return the primary session (creating it if necessary)
@@ -1004,7 +1024,7 @@ func newGarlic(tunName, samAddr, user, password string, options []string) (*Garl
 			return nil, fmt.Errorf("onramp NewGarlic: %v", err)
 		}
 	}
-	if g.SAM, err = g.samSession(); err != nil {
+	if _, err = g.samSession(); err != nil {
 		log.WithError(err).Error("Failed to create SAM session")
 		if g.Bridge != nil {
 			g.Bridge.Stop(context.Background())
