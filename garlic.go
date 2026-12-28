@@ -145,7 +145,8 @@ func (g *Garlic) String() string {
 	case DEST_BASE64:
 		r = g.ServiceKeys.Address.Base64()
 	case DEST_BASE64_BYTES:
-		r = string(g.ServiceKeys.Address.Bytes())
+		bytes, _ := g.ServiceKeys.Address.ToBytes()
+		r = string(bytes)
 	default:
 		r = g.ServiceKeys.Address.DestHash().Hash()
 	}
