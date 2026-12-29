@@ -5,14 +5,13 @@ go 1.26.8
 require (
 	github.com/cretz/bine v0.2.0
 	github.com/go-i2p/go-sam-bridge v0.1.70002-0.20261210042829-237f152c4c2e
-	github.com/go-i2p/go-sam-go v0.33.1
+	github.com/go-i2p/go-sam-go v0.33.2-0.20261228164110-cce1762d2e8c
 	github.com/go-i2p/i2pkeys v0.33.92
 	github.com/go-i2p/logger v0.1.70001
 )
 
 require (
 	filippo.io/edwards25519 v1.2.0 // indirect
-	github.com/armon/circbuf v0.0.0-20190214190532-5111143e8da2 // indirect
 	github.com/beevik/ntp v1.5.0 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/dchest/siphash v1.2.3 // indirect
@@ -30,7 +29,6 @@ require (
 	github.com/go-i2p/noise v1.1.70001-0.20261118202026-19560feb154e // indirect
 	github.com/go-i2p/path v0.1.70002-0.20261209033203-6e26716aed82 // indirect
 	github.com/go-i2p/pool v0.1.70002-0.20261118051347-c9735934f8df // indirect
-	github.com/go-i2p/red25519 v0.0.0-20260908204607-9444de34c638 // indirect
 	github.com/go-i2p/su3 v0.1.70002-0.20261118212449-87c810d364df // indirect
 	github.com/go-viper/mapstructure/v2 v2.5.0 // indirect
 	github.com/hashicorp/golang-lru/v2 v2.0.7 // indirect
