@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-i2p/go-sam-bridge/lib/embedding"
@@ -44,6 +45,7 @@ type Garlic struct {
 	samMu              sync.Mutex                                    // Guards SAM and the creation of the PRIMARY session
 	hybrid2Sub         *hybrid2.HybridSession                        // Hybrid2 session for efficient datagram messaging
 	hybrid1Sub         *hybrid1.Hybrid1Session                       // Hybrid1 session for i2pd-compatible datagrams
+	closes             atomic.Int64                                  // Counts calls of Close, which end the listeners
 
 	// Common fields
 	ServiceKeys *i2pkeys.I2PKeys
@@ -613,22 +615,16 @@ func (g *Garlic) OldListen(args ...string) (net.Listener, error) {
 // This method uses PRIMARY sessions with stream subsessions for efficient
 // tunnel sharing. Multiple stream connections share the same I2P tunnels,
 // reducing resource overhead significantly.
+//
+// The listener creates a new session with the same keys when the SAM bridge
+// closes the old one.
 func (g *Garlic) ListenStream() (net.Listener, error) {
 	log.Debug("Setting up stream listener")
 	if err := g.ensureSAMSession("ListenStream", "Failed to create SAM session for stream listener"); err != nil {
 		return nil, err
 	}
 
-	// Setup stream subsession (which ensures PRIMARY session exists)
-	var err error
-	if g.streamSub, err = g.setupStreamSubSession(); err != nil {
-		log.WithError(err).Error("Failed to setup stream subsession")
-		return nil, fmt.Errorf("onramp ListenStream: %v", err)
-	}
-
-	// Create listener from subsession
-	log.Debug("Creating new stream listener from subsession")
-	listener, err := g.streamSub.StreamSession.Listen()
+	listener, err := newGarlicListener(g)
 	if err != nil {
 		log.WithError(err).Error("Failed to create stream listener")
 		return nil, fmt.Errorf("onramp ListenStream: %v", err)
@@ -923,6 +919,8 @@ func (g *Garlic) DialContextToPort(ctx context.Context, network, addr string, fr
 // if it was registered via EnableAutoCleanup.
 func (g *Garlic) Close() error {
 	log.WithField("name", g.getName()).Debug("Closing Garlic sessions")
+
+	g.closes.Add(1)
 
 	// Unregister from automatic cleanup registry and clear finalizer
 	registry.unregister(g)
