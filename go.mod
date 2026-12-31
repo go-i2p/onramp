@@ -4,33 +4,31 @@ go 1.26.8
 
 require (
 	github.com/cretz/bine v0.2.0
-	github.com/go-i2p/go-sam-bridge v0.1.70002-0.20261210042829-237f152c4c2e
-	github.com/go-i2p/go-sam-go v0.33.1
+	github.com/go-i2p/go-sam-bridge v0.1.70002-0.20261229182720-7ab7a5a7fcc9
+	github.com/go-i2p/go-sam-go v0.33.2-0.20261228164110-cce1762d2e8c
 	github.com/go-i2p/i2pkeys v0.33.92
-	github.com/go-i2p/logger v0.1.70001
+	github.com/go-i2p/logger v0.1.70002-0.20261228165033-39d2d370badd
 )
 
 require (
 	filippo.io/edwards25519 v1.2.0 // indirect
-	github.com/armon/circbuf v0.0.0-20190214190532-5111143e8da2 // indirect
 	github.com/beevik/ntp v1.5.0 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/dchest/siphash v1.2.3 // indirect
 	github.com/fsnotify/fsnotify v1.10.1 // indirect
-	github.com/go-i2p/common v0.1.70002-0.20261119215643-04ce16da67a0 // indirect
+	github.com/go-i2p/common v0.1.70002-0.20261229061004-4ad63105f5d8 // indirect
 	github.com/go-i2p/crypto v0.1.70002-0.20261118201949-96ca77ddd35f // indirect
 	github.com/go-i2p/elgamal v0.1.70001 // indirect
-	github.com/go-i2p/go-datagrams v0.1.70002-0.20261201012752-5983b36ab557 // indirect
-	github.com/go-i2p/go-i2cp v0.1.70002-0.20261119225148-663cb449c60a // indirect
-	github.com/go-i2p/go-i2p v0.1.70002-0.20261210021024-a2756c2e8c03 // indirect
+	github.com/go-i2p/go-datagrams v0.1.70002-0.20261226190555-522eaeb0777c // indirect
+	github.com/go-i2p/go-i2cp v0.1.70002-0.20261228164016-6c0676aaed9f // indirect
+	github.com/go-i2p/go-i2p v0.1.70002-0.20261231020322-5de689563a41 // indirect
 	github.com/go-i2p/go-nat-listener v0.1.70002-0.20261015233531-1e3cbd432928 // indirect
-	github.com/go-i2p/go-noise v0.1.70002-0.20261209033203-2370019ce8ad // indirect
-	github.com/go-i2p/go-streaming v0.1.70002-0.20261201012753-a7c071ed1642 // indirect
+	github.com/go-i2p/go-noise v0.1.70002-0.20261228060659-57eca8b2d279 // indirect
+	github.com/go-i2p/go-streaming v0.1.70002-0.20261229061249-cd4773dedddc // indirect
 	github.com/go-i2p/go-unzip v0.0.0-20260908193701-6ecb33740b07 // indirect
 	github.com/go-i2p/noise v1.1.70001-0.20261118202026-19560feb154e // indirect
-	github.com/go-i2p/path v0.1.70002-0.20261209033203-6e26716aed82 // indirect
+	github.com/go-i2p/path v0.1.70002-0.20261222003107-85c1dce07055 // indirect
 	github.com/go-i2p/pool v0.1.70002-0.20261118051347-c9735934f8df // indirect
-	github.com/go-i2p/red25519 v0.0.0-20260908204607-9444de34c638 // indirect
 	github.com/go-i2p/su3 v0.1.70002-0.20261118212449-87c810d364df // indirect
 	github.com/go-viper/mapstructure/v2 v2.5.0 // indirect
 	github.com/hashicorp/golang-lru/v2 v2.0.7 // indirect
