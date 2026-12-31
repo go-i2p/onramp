@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
@@ -39,7 +40,7 @@ type Garlic struct {
 	streamSub          *primary.StreamSubSession                     // Stream subsession for TCP-like connections
 	streamSubsByPort   map[streamPortTuple]*primary.StreamSubSession // Port-specific stream subsessions keyed by FROM_PORT/TO_PORT
 	persistentFromPort int                                           // Lazily selected local virtual port reused across DialToPort calls without explicit FROM_PORT
-	streamSubsMu       sync.Mutex                                    // Guards the creation of stream subsessions
+	streamSubsMu       sync.Mutex                                    // Guards the subsessions, and reads from the PRIMARY session's connection
 	samMu              sync.Mutex                                    // Guards SAM and the creation of the PRIMARY session
 	hybrid2Sub         *hybrid2.HybridSession                        // Hybrid2 session for efficient datagram messaging
 	hybrid1Sub         *hybrid1.Hybrid1Session                       // Hybrid1 session for i2pd-compatible datagrams
@@ -262,6 +263,48 @@ func (g *Garlic) setupPrimarySession() (*primary.PrimarySession, error) {
 	return g.primary, nil
 }
 
+// dropLostSession forgets the PRIMARY session and its subsessions if the SAM
+// bridge closed them, so that the next use creates new ones with the same keys.
+// The caller holds streamSubsMu.
+func (g *Garlic) dropLostSession() {
+	g.samMu.Lock()
+	defer g.samMu.Unlock()
+	if g.primary == nil || g.SAM == nil || !closedByPeer(g.SAM) {
+		return
+	}
+	log.WithField("name", g.getName()).Warn("The SAM bridge closed the PRIMARY session, creating a new one")
+	_ = g.primary.Close()
+	g.primary = nil
+	g.streamSub = nil
+	g.streamSubsByPort = nil
+	g.hybrid1Sub = nil
+	g.hybrid2Sub = nil
+}
+
+// closedByPeer reports whether the other side closed the connection of a session.
+// The bridge sends nothing there on its own, except for PING.
+func closedByPeer(conn net.Conn) bool {
+	defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
+	var line []byte
+	for buf := make([]byte, 1); ; {
+		wait := time.Millisecond
+		if len(line) > 0 {
+			wait = time.Second
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(wait))
+		if _, err := conn.Read(buf); err != nil {
+			return !errors.Is(err, os.ErrDeadlineExceeded)
+		}
+		if line = append(line, buf[0]); buf[0] != '\n' {
+			continue
+		}
+		if text, ok := strings.CutPrefix(string(line), "PING"); ok {
+			_, _ = conn.Write([]byte("PONG" + text))
+		}
+		line = nil
+	}
+}
+
 // setupStreamSubSession creates or returns the stream subsession.
 // This method creates a stream subsession attached to the PRIMARY session,
 // enabling TCP-like reliable connections that share the PRIMARY session's tunnels.
@@ -274,6 +317,7 @@ func (g *Garlic) setupPrimarySession() (*primary.PrimarySession, error) {
 func (g *Garlic) setupStreamSubSession() (*primary.StreamSubSession, error) {
 	g.streamSubsMu.Lock()
 	defer g.streamSubsMu.Unlock()
+	g.dropLostSession()
 	if g.streamSub == nil {
 		log.WithField("name", g.getName()).Debug("Setting up stream subsession")
 
@@ -371,6 +415,7 @@ func (g *Garlic) setupStreamSubSessionWithPorts(fromPort, toPort int) (*primary.
 
 	g.streamSubsMu.Lock()
 	defer g.streamSubsMu.Unlock()
+	g.dropLostSession()
 
 	if existing, ok := g.streamSubsByPort[streamPortTuple{from: fromPort, to: toPort}]; ok {
 		return existing, nil
@@ -439,6 +484,8 @@ func (g *Garlic) getHybrid1ID() string {
 
 // setupHybridPacketSession ensures PRIMARY exists and initializes a packet session once.
 func (g *Garlic) setupHybridPacketSession(setupLabel string, setupFn func(options []string) error) error {
+	g.streamSubsMu.Lock()
+	defer g.streamSubsMu.Unlock()
 	if _, err := g.setupPrimarySession(); err != nil {
 		return err
 	}
