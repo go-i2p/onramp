@@ -1013,15 +1013,10 @@ func newGarlic(tunName, samAddr, user, password string, options []string) (*Garl
 		return nil, fmt.Errorf("onramp NewGarlic: %v", err)
 	}
 	if g.Bridge != nil {
-		g.Bridge.Start(context.Background())
-		// Bridge.Start is non-blocking: the TCP accept loop runs in a goroutine.
-		// Wait until the SAM port is actually accepting connections before we
-		// attempt to create a SAM session, otherwise we race and get
-		// "connection refused".
-		if err := waitForSAMReady(g.getAddr(), 300*time.Second); err != nil {
-			log.WithError(err).Error("Embedded SAM bridge did not become ready")
+		if err := startSAMBridge(g.Bridge, g.getAddr(), embedding.DefaultI2CPAddr, 300*time.Second); err != nil {
+			log.WithError(err).Error("Failed to start embedded SAM bridge")
 			g.Bridge.Stop(context.Background())
-			return nil, fmt.Errorf("onramp NewGarlic: %v", err)
+			return nil, fmt.Errorf("onramp NewGarlic: %w", err)
 		}
 	}
 	if _, err = g.samSession(); err != nil {
