@@ -1,6 +1,7 @@
 package onramp
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"time"
@@ -48,6 +49,44 @@ func checkPortAvailable(addr string) bool {
 	return true
 }
 
+// startSAMBridge starts the bridge and waits until its port accepts connections.
+// Start may take minutes, since it returns after the start of the router. If it
+// fails, only another program can still open the port.
+func startSAMBridge(bridge embedding.Lifecycle, samAddr, i2cpAddr string, timeout time.Duration) error {
+	err := bridge.Start(context.Background())
+	if err == nil {
+		return waitForSAMReady(samAddr, timeout)
+	}
+	if waitForOtherBridge(samAddr, i2cpAddr, min(timeout, embedding.DefaultEmbeddedRouterTimeout)) {
+		return nil
+	}
+	return err
+}
+
+// waitForOtherBridge reports whether another bridge accepts connections at
+// samAddr. A program that started at the same time opens the I2CP port of its
+// router first, so it waits as long as that port is open.
+func waitForOtherBridge(samAddr, i2cpAddr string, timeout time.Duration) bool {
+	for deadline := time.Now().Add(timeout); ; time.Sleep(100 * time.Millisecond) {
+		if accepts(samAddr) {
+			return true
+		}
+		if !accepts(i2cpAddr) || time.Now().After(deadline) {
+			// The port of the bridge may have opened after the first look.
+			return accepts(samAddr)
+		}
+	}
+}
+
+func accepts(addr string) bool {
+	conn, err := net.DialTimeout("tcp", addr, 500*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	conn.Close()
+	return true
+}
+
 // waitForSAMReady polls the SAM address until it accepts a TCP connection
 // or the timeout elapses.  This is needed because Bridge.Start() is
 // non-blocking — the TCP accept loop runs in a background goroutine that
@@ -55,9 +94,7 @@ func checkPortAvailable(addr string) bool {
 func waitForSAMReady(addr string, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		conn, err := net.DialTimeout("tcp", addr, 500*time.Millisecond)
-		if err == nil {
-			conn.Close()
+		if accepts(addr) {
 			return nil
 		}
 		time.Sleep(100 * time.Millisecond)
