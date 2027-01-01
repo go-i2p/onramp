@@ -106,7 +106,7 @@ func (r *cleanupRegistry) cleanupAll() {
 func setupFinalizer(g *Garlic) {
 	runtime.SetFinalizer(g, func(g *Garlic) {
 		// Check if already closed by checking if sessions exist
-		if g.primary != nil || g.SAM != nil || g.streamSub != nil || g.hybrid2Sub != nil {
+		if g.getPrimary() != nil || g.SAM != nil || g.streamSub != nil || g.hybrid2Sub != nil {
 			log.WithField("name", g.getName()).Warn("Garlic instance garbage collected without Close(), attempting cleanup")
 			if err := g.Close(); err != nil {
 				log.WithError(err).WithField("name", g.getName()).Error("Finalizer cleanup failed")
