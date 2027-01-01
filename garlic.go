@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
@@ -39,8 +40,12 @@ type Garlic struct {
 	streamSub          *primary.StreamSubSession                     // Stream subsession for TCP-like connections
 	streamSubsByPort   map[streamPortTuple]*primary.StreamSubSession // Port-specific stream subsessions keyed by FROM_PORT/TO_PORT
 	persistentFromPort int                                           // Lazily selected local virtual port reused across DialToPort calls without explicit FROM_PORT
-	streamSubsMu       sync.Mutex                                    // Guards the creation of stream subsessions
+	streamSubsMu       sync.Mutex                                    // Guards the subsessions, and reads from the PRIMARY session's connection
 	samMu              sync.Mutex                                    // Guards SAM and the creation of the PRIMARY session
+	connMu             sync.Mutex                                    // Guards primary, and changes of SAM, so that Close needn't wait for samMu
+	closing            int                                           // Counts running calls of Close, which allow no new sessions. Guarded by connMu
+	closeCount         int                                           // Counts all calls of Close. Guarded by connMu
+	closedSAM          *sam3.SAM                                     // The connection that Close has closed last. Guarded by connMu
 	hybrid2Sub         *hybrid2.HybridSession                        // Hybrid2 session for efficient datagram messaging
 	hybrid1Sub         *hybrid1.Hybrid1Session                       // Hybrid1 session for i2pd-compatible datagrams
 
@@ -189,14 +194,54 @@ func (g *Garlic) getHybrid2ID() string {
 	return g.getName() + "-hybrid2"
 }
 
+// errClosing is returned for sessions that are created during Close.
+var errClosing = fmt.Errorf("the tunnel is closing: %w", net.ErrClosed)
+
+// connect opens a new connection to the SAM bridge, unless Close runs meanwhile.
+// If Close starts later, it closes the connection. The caller holds samMu.
+func (g *Garlic) connect() error {
+	g.connMu.Lock()
+	closeCount := g.closeCount
+	g.connMu.Unlock()
+	sam, err := createSAMSession(g.getAddr(), g.samUser, g.samPassword)
+	g.connMu.Lock()
+	defer g.connMu.Unlock()
+	if err == nil && (g.closing > 0 || g.closeCount != closeCount) {
+		_ = sam.Close()
+		sam, err = nil, errClosing
+	}
+	if err != nil {
+		sam = nil
+	}
+	g.SAM = sam
+	return err
+}
+
+func (g *Garlic) getPrimary() *primary.PrimarySession {
+	g.connMu.Lock()
+	defer g.connMu.Unlock()
+	return g.primary
+}
+
+// keepPrimary stores a new PRIMARY session, unless Close has closed its
+// connection meanwhile. The caller holds samMu.
+func (g *Garlic) keepPrimary(p *primary.PrimarySession) error {
+	g.connMu.Lock()
+	defer g.connMu.Unlock()
+	if g.SAM == g.closedSAM {
+		_ = p.Close()
+		return errClosing
+	}
+	g.primary = p
+	return nil
+}
+
 func (g *Garlic) samSession() (*sam3.SAM, error) {
 	g.samMu.Lock()
 	defer g.samMu.Unlock()
 	if g.SAM == nil {
 		log.WithField("address", g.getAddr()).Debug("Creating new SAM session")
-		var err error
-		g.SAM, err = createSAMSession(g.getAddr(), g.samUser, g.samPassword)
-		if err != nil {
+		if err := g.connect(); err != nil {
 			log.WithError(err).Error("Failed to create SAM session")
 			return nil, fmt.Errorf("onramp samSession: %v", err)
 		}
@@ -219,7 +264,8 @@ func (g *Garlic) samSession() (*sam3.SAM, error) {
 func (g *Garlic) setupPrimarySession() (*primary.PrimarySession, error) {
 	g.samMu.Lock()
 	defer g.samMu.Unlock()
-	if g.primary == nil {
+	session := g.getPrimary()
+	if session == nil {
 		log.WithField("name", g.getName()).Debug("Setting up PRIMARY session")
 
 		// Get or generate I2P keys
@@ -237,9 +283,7 @@ func (g *Garlic) setupPrimarySession() (*primary.PrimarySession, error) {
 		if g.SAM != nil {
 			_ = g.SAM.Close()
 		}
-		g.SAM, err = createSAMSession(g.getAddr(), g.samUser, g.samPassword)
-		if err != nil {
-			g.SAM = nil
+		if err = g.connect(); err != nil {
 			log.WithError(err).Error("Failed to connect for PRIMARY session")
 			return nil, fmt.Errorf("onramp setupPrimarySession: %v", err)
 		}
@@ -247,7 +291,7 @@ func (g *Garlic) setupPrimarySession() (*primary.PrimarySession, error) {
 		// Create PRIMARY session with Ed25519 signature type (type 7)
 		// This provides modern cryptography and is the recommended default
 		// sam3.SAM.NewPrimarySession returns *primary.PrimarySession
-		g.primary, err = g.SAM.NewPrimarySession(
+		session, err = g.SAM.NewPrimarySession(
 			g.getName(),
 			*g.ServiceKeys,
 			g.getOptions(),
@@ -257,9 +301,57 @@ func (g *Garlic) setupPrimarySession() (*primary.PrimarySession, error) {
 			return nil, fmt.Errorf("onramp setupPrimarySession: %v", err)
 		}
 
+		if err := g.keepPrimary(session); err != nil {
+			return nil, fmt.Errorf("onramp setupPrimarySession: %v", err)
+		}
 		log.Debug("PRIMARY session created successfully")
 	}
-	return g.primary, nil
+	return session, nil
+}
+
+// dropLostSession forgets the PRIMARY session and its subsessions if the SAM
+// bridge closed them, so that the next use creates new ones with the same keys.
+// The caller holds streamSubsMu.
+func (g *Garlic) dropLostSession() {
+	g.samMu.Lock()
+	defer g.samMu.Unlock()
+	session := g.getPrimary()
+	if session == nil || g.SAM == nil || !closedByPeer(g.SAM) {
+		return
+	}
+	log.WithField("name", g.getName()).Warn("The SAM bridge closed the PRIMARY session, creating a new one")
+	_ = session.Close()
+	g.connMu.Lock()
+	g.primary = nil
+	g.connMu.Unlock()
+	g.streamSub = nil
+	g.streamSubsByPort = nil
+	g.hybrid1Sub = nil
+	g.hybrid2Sub = nil
+}
+
+// closedByPeer reports whether the other side closed the connection of a session.
+// The bridge sends nothing there on its own, except for PING.
+func closedByPeer(conn net.Conn) bool {
+	defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
+	var line []byte
+	for buf := make([]byte, 1); ; {
+		wait := time.Millisecond
+		if len(line) > 0 {
+			wait = time.Second
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(wait))
+		if _, err := conn.Read(buf); err != nil {
+			return !errors.Is(err, os.ErrDeadlineExceeded)
+		}
+		if line = append(line, buf[0]); buf[0] != '\n' {
+			continue
+		}
+		if text, ok := strings.CutPrefix(string(line), "PING"); ok {
+			_, _ = conn.Write([]byte("PONG" + text))
+		}
+		line = nil
+	}
 }
 
 // setupStreamSubSession creates or returns the stream subsession.
@@ -274,20 +366,21 @@ func (g *Garlic) setupPrimarySession() (*primary.PrimarySession, error) {
 func (g *Garlic) setupStreamSubSession() (*primary.StreamSubSession, error) {
 	g.streamSubsMu.Lock()
 	defer g.streamSubsMu.Unlock()
+	g.dropLostSession()
 	if g.streamSub == nil {
 		log.WithField("name", g.getName()).Debug("Setting up stream subsession")
 
 		// Ensure PRIMARY session exists first
-		if _, err := g.setupPrimarySession(); err != nil {
+		session, err := g.setupPrimarySession()
+		if err != nil {
 			return nil, err
 		}
 
 		// Create stream subsession with explicit port configuration
 		// This is the recommended approach for reliable I2P connections
-		var err error
 		// Use explicit ports: any local port (0) and any remote port (0)
 		// This ensures proper port allocation for both client and server connections
-		g.streamSub, err = g.primary.NewStreamSubSessionWithPort(g.getStreamSubID(), g.getOptions(), 0, 0)
+		g.streamSub, err = session.NewStreamSubSessionWithPort(g.getStreamSubID(), g.getOptions(), 0, 0)
 		if err != nil {
 			log.WithError(err).Error("Failed to create stream subsession with ports")
 			return nil, fmt.Errorf("onramp setupStreamSubSession: %v", err)
@@ -371,6 +464,7 @@ func (g *Garlic) setupStreamSubSessionWithPorts(fromPort, toPort int) (*primary.
 
 	g.streamSubsMu.Lock()
 	defer g.streamSubsMu.Unlock()
+	g.dropLostSession()
 
 	if existing, ok := g.streamSubsByPort[streamPortTuple{from: fromPort, to: toPort}]; ok {
 		return existing, nil
@@ -382,12 +476,13 @@ func (g *Garlic) setupStreamSubSessionWithPorts(fromPort, toPort int) (*primary.
 		"to_port":   toPort,
 	}).Debug("Setting up port-specific stream subsession")
 
-	if _, err := g.setupPrimarySession(); err != nil {
+	session, err := g.setupPrimarySession()
+	if err != nil {
 		return nil, err
 	}
 
 	subID := fmt.Sprintf("%s-stream-%d-%d", g.getName(), fromPort, toPort)
-	sub, err := g.primary.NewStreamSubSessionWithPort(subID, g.getOptions(), fromPort, toPort)
+	sub, err := session.NewStreamSubSessionWithPort(subID, g.getOptions(), fromPort, toPort)
 	if err != nil {
 		log.WithError(err).WithFields(logger.Fields{
 			"subsession_id": subID,
@@ -417,9 +512,9 @@ func (g *Garlic) setupStreamSubSessionWithPorts(fromPort, toPort int) (*primary.
 func (g *Garlic) setupHybrid2Session() (*hybrid2.HybridSession, error) {
 	if g.hybrid2Sub == nil {
 		log.WithField("name", g.getName()).Debug("Setting up hybrid2 session")
-		err := g.setupHybridPacketSession("hybrid2 session", func(options []string) error {
+		err := g.setupHybridPacketSession("hybrid2 session", func(session *primary.PrimarySession, options []string) error {
 			var err error
-			g.hybrid2Sub, err = hybrid2.NewHybridSession(g.primary, g.getHybrid2ID(), hybrid2.WithOptions(options))
+			g.hybrid2Sub, err = hybrid2.NewHybridSession(session, g.getHybrid2ID(), hybrid2.WithOptions(options))
 			if err != nil {
 				return fmt.Errorf("onramp setupHybrid2Session: %v", err)
 			}
@@ -438,12 +533,15 @@ func (g *Garlic) getHybrid1ID() string {
 }
 
 // setupHybridPacketSession ensures PRIMARY exists and initializes a packet session once.
-func (g *Garlic) setupHybridPacketSession(setupLabel string, setupFn func(options []string) error) error {
-	if _, err := g.setupPrimarySession(); err != nil {
+func (g *Garlic) setupHybridPacketSession(setupLabel string, setupFn func(session *primary.PrimarySession, options []string) error) error {
+	g.streamSubsMu.Lock()
+	defer g.streamSubsMu.Unlock()
+	session, err := g.setupPrimarySession()
+	if err != nil {
 		return err
 	}
 	subOpts := append(g.getOptions(), "PORT=0")
-	if err := setupFn(subOpts); err != nil {
+	if err := setupFn(session, subOpts); err != nil {
 		log.WithError(err).Error("Failed to create " + setupLabel)
 		return err
 	}
@@ -462,9 +560,9 @@ func (g *Garlic) setupHybridPacketSession(setupLabel string, setupFn func(option
 func (g *Garlic) setupHybrid1Session() (*hybrid1.Hybrid1Session, error) {
 	if g.hybrid1Sub == nil {
 		log.WithField("name", g.getName()).Debug("Setting up hybrid1 session")
-		err := g.setupHybridPacketSession("hybrid1 session", func(options []string) error {
+		err := g.setupHybridPacketSession("hybrid1 session", func(session *primary.PrimarySession, options []string) error {
 			var err error
-			g.hybrid1Sub, err = hybrid1.NewHybrid1Session(g.primary, g.getHybrid1ID(), hybrid1.WithOptions(options))
+			g.hybrid1Sub, err = hybrid1.NewHybrid1Session(session, g.getHybrid1ID(), hybrid1.WithOptions(options))
 			if err != nil {
 				return fmt.Errorf("onramp setupHybrid1Session: %v", err)
 			}
@@ -880,6 +978,20 @@ func (g *Garlic) Close() error {
 	// Unregister from automatic cleanup registry and clear finalizer
 	registry.unregister(g)
 
+	// A dial that waits would create a new session once the current one is
+	// closed, and hold streamSubsMu until that has tunnels.
+	g.connMu.Lock()
+	g.closing++
+	g.closeCount++
+	session, sam := g.primary, g.SAM
+	g.primary, g.closedSAM = nil, sam
+	g.connMu.Unlock()
+	defer func() {
+		g.connMu.Lock()
+		g.closing--
+		g.connMu.Unlock()
+	}()
+
 	var errors []error
 
 	// Close hybrid2 session (closes its subsessions)
@@ -903,8 +1015,8 @@ func (g *Garlic) Close() error {
 	}
 
 	// Close PRIMARY session (automatically closes all subsessions)
-	if g.primary != nil {
-		if err := g.primary.Close(); err != nil {
+	if session != nil {
+		if err := session.Close(); err != nil {
 			log.WithError(err).Error("Failed to close PRIMARY session")
 			errors = append(errors, fmt.Errorf("PRIMARY session: %v", err))
 		} else {
@@ -913,8 +1025,8 @@ func (g *Garlic) Close() error {
 	}
 
 	// Close SAM connection
-	if g.SAM != nil {
-		if err := g.SAM.Close(); err != nil {
+	if sam != nil {
+		if err := sam.Close(); err != nil {
 			log.WithError(err).Error("Failed to close SAM connection")
 			errors = append(errors, fmt.Errorf("SAM connection: %v", err))
 		} else {
@@ -923,9 +1035,8 @@ func (g *Garlic) Close() error {
 	}
 
 	// Clear references
-	g.primary = nil
-	g.streamSub = nil
 	g.streamSubsMu.Lock()
+	g.streamSub = nil
 	g.streamSubsByPort = nil
 	g.persistentFromPort = 0
 	g.streamSubsMu.Unlock()
